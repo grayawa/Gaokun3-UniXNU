@@ -1,0 +1,760 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index f0f7650..0224bbf 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -69,17 +69,85 @@ STATIC
+ EFI_STATUS
+ ReadBootVideo (UINT64 Video[6])
+ {
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL           *Gop;
+-  EFI_STATUS                            Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *BestGop;
++  EFI_STATUS                    Status;
++  EFI_STATUS                    LastError;
++  EFI_HANDLE                    *Handles;
++  UINTN                         Count;
++  UINTN                         Index;
+ 
+   ZeroMem (Video, 6 * sizeof (*Video));
+-  Status = gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop);
+-  if (EFI_ERROR (Status)) {
+-    Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
++  LastError = EFI_NOT_FOUND;
++  BestGop   = NULL;
++
++  if (gST->ConsoleOutHandle != NULL) {
++    Status = gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop);
++    if (!EFI_ERROR (Status)) {
++      BestGop = Gop;
++      Status  = DarwinBootVideoFromGop (Gop, Video);
++      if (!EFI_ERROR (Status)) { return EFI_SUCCESS; }
++      LastError = Status;
++    }
++  }
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &Count, &Handles);
++  if (Status == EFI_NOT_FOUND) {
++    return (LastError == EFI_NOT_FOUND) ? EFI_SUCCESS : LastError;
+   }
+-  if (Status == EFI_NOT_FOUND) { return EFI_SUCCESS; }
+   if (EFI_ERROR (Status)) { return Status; }
+-  return DarwinBootVideoFromGop (Gop, Video);
++
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop);
++    if (EFI_ERROR (Status)) { continue; }
++    if (BestGop == NULL) { BestGop = Gop; }
++    Status = DarwinBootVideoFromGop (Gop, Video);
++    if (!EFI_ERROR (Status)) {
++      FreePool (Handles);
++      return EFI_SUCCESS;
++    }
++    LastError = Status;
++  }
++
++  //
++  // Qualcomm WoA DisplayDxe quirk (MateBook E Go / gaokun3):
++  // Rotated landscape Mode 7 (2560x1600) reports FrameBufferBase = 0.
++  // Try switching to native unrotated Mode 0 (1600x2560) first; if
++  // FrameBufferBase is still 0, fall back to Display Reserved (0xC6200000
++  // from UEFIPLAT.CFG, 36 MiB).
++  //
++  if ((BestGop != NULL) && (BestGop->Mode != NULL) && (BestGop->Mode->Info != NULL) &&
++      (BestGop->Mode->FrameBufferBase == 0)) {
++    if (BestGop->Mode->Mode != 0) {
++      BestGop->SetMode (BestGop, 0);
++      Status = DarwinBootVideoFromGop (BestGop, Video);
++      if (!EFI_ERROR (Status)) {
++        FreePool (Handles);
++        return EFI_SUCCESS;
++      }
++    }
++
++    if ((BestGop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) &&
++        (BestGop->Mode->Info->HorizontalResolution > 0) &&
++        (BestGop->Mode->Info->VerticalResolution > 0) &&
++        (BestGop->Mode->Info->PixelsPerScanLine >= BestGop->Mode->Info->HorizontalResolution)) {
++      UINT64  RowBytes = (UINT64)BestGop->Mode->Info->PixelsPerScanLine * 4;
++      UINT64  Bytes    = RowBytes * BestGop->Mode->Info->VerticalResolution;
++      if (Bytes <= 0x02400000ULL) {
++        Video[0] = 0xC6200000ULL;
++        Video[1] = 1;
++        Video[2] = RowBytes;
++        Video[3] = BestGop->Mode->Info->HorizontalResolution;
++        Video[4] = BestGop->Mode->Info->VerticalResolution;
++        Video[5] = 32;
++        FreePool (Handles);
++        return EFI_SUCCESS;
++      }
++    }
++  }
++
++  FreePool (Handles);
++  return LastError;
+ }
+ 
+ STATIC
+@@ -286,7 +354,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINTN *RootImageOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -297,6 +365,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   UINTN  TrustCandidate;
+   UINTN  AddonCandidate;
+   UINTN  PolicyCandidate;
++  UINTN  RootImageCandidate;
+   UINTN  MemoryCandidate;
+   UINTN  ExcludedCandidate;
+   UINTN  ExcludedLength;
+@@ -310,6 +379,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   TrustCandidate = MAX_UINTN;
+   AddonCandidate = MAX_UINTN;
+   PolicyCandidate = MAX_UINTN;
++  RootImageCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
+   ExcludedCandidate = MAX_UINTN;
+   ExcludedLength = 0;
+@@ -351,6 +421,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+       if ((PolicyCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       PolicyCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "RootImage") == 0) {
++      if ((RootImageCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
++      RootImageCandidate = *Offset;
++    }
+     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {
+       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+       MemoryCandidate = *Offset;
+@@ -392,6 +466,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     if ((Path != 2) || (*PolicyOffset != MAX_UINTN)) { return FALSE; }
+     *PolicyOffset = PolicyCandidate;
+   }
++  if (RootImageCandidate != MAX_UINTN) {
++    if ((Path != 2) || (*RootImageOffset != MAX_UINTN)) { return FALSE; }
++    *RootImageOffset = RootImageCandidate;
++  }
+   if (MemoryCandidate != MAX_UINTN) {
+     if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
+     *WindowSize = U64 (Data + MemoryCandidate);
+@@ -408,7 +486,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, RootImageOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -497,15 +575,13 @@ STATIC
+ VOID
+ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+ {
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+-  UINT64                       Video[6];
+-  UINTN                        Scale = 4, X = 0, Y, Index, Gx, Gy, Dx, Dy, Cell, Line;
+-  UINT32                       *Fb;
+-  UINT64                       Glyph, Data;
+-  CHAR16                       Ch;
+-
+-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) ||
+-      EFI_ERROR (DarwinBootVideoFromGop (Gop, Video))) { return; }
++  UINT64  Video[6];
++  UINTN   Scale = 4, X = 0, Y, Index, Gx, Gy, Dx, Dy, Cell, Line;
++  UINT32  *Fb;
++  UINT64  Glyph, Data;
++  CHAR16  Ch;
++
++  if (EFI_ERROR (ReadBootVideo (Video)) || (Video[0] == 0)) { return; }
+   Cell = 6 * Scale;
+   Line = 14 * Scale;
+   Y = Video[4] / 4 + Row * Line;
+@@ -759,6 +835,379 @@ LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, DARWIN_LOADER_INPUT *In
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
++// Locate a GPT partition carrying a valid SHNGROOT header via BlockIo, allocate
++// EfiReservedMemoryType across secondary EfiConventionalMemory banks first and
++// the top of the largest free DRAM run last (preserving >=5-6 GiB contiguous in
++// the main bank for XNU's owned_memory_size window), stream the image in 8 MiB
++// chunks with framebuffer progress, and flush D-cache before handoff.
++#define SHNG_MAX_SEGS 32
++typedef struct {
++  UINT64  Phys;
++  UINT64  Size;
++} SHNG_SEG_ENTRY;
++
++typedef struct {
++  CHAR8           Magic[8];     // "SHNGSEG1"
++  UINT32          Version;      // 1
++  UINT32          Count;
++  UINT64          TotalBytes;
++  SHNG_SEG_ENTRY  Segs[SHNG_MAX_SEGS];
++} SHNG_SEG_TABLE;
++
++typedef struct {
++  UINT64  Base;
++  UINT64  End;
++} FREE_RUN;
++
++STATIC
++VOID
++FreeShngSegs (
++  IN CONST SHNG_SEG_ENTRY  *Segs,
++  IN UINTN                 Count
++  )
++{
++  UINTN  Idx;
++
++  for (Idx = 0; Idx < Count; Idx++) {
++    if ((Segs[Idx].Phys != 0) && (Segs[Idx].Size != 0)) {
++      gBS->FreePages (Segs[Idx].Phys, EFI_SIZE_TO_PAGES (Segs[Idx].Size));
++    }
++  }
++}
++
++STATIC
++EFI_STATUS
++TryAllocShngRun (
++  IN     UINT64          RunBase,
++  IN     UINT64          RunEndVal,
++  IN     UINT64          Margin,
++  IN     UINT64          MinSpan,
++  IN OUT UINT64          *Remaining,
++  IN OUT SHNG_SEG_ENTRY  *Segs,
++  IN OUT UINTN           *SegCount,
++  IN     UINTN           MaxSegs
++  )
++{
++  UINT64                Lo;
++  UINT64                Hi;
++  UINT64                Avail;
++  UINT64                Take;
++  EFI_PHYSICAL_ADDRESS  Addr;
++  EFI_STATUS            Status;
++
++  if ((*Remaining == 0) || (*SegCount >= MaxSegs)) {
++    return EFI_SUCCESS;
++  }
++  if (RunBase > MAX_UINT64 - Margin) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  Lo = ALIGN_VALUE (RunBase + Margin, SIZE_1MB);
++  Hi = RunEndVal & ~(UINT64)(SIZE_1MB - 1);
++  if ((Hi <= Lo) || ((Hi - Lo) < MinSpan)) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  Avail = Hi - Lo;
++  Take = (Avail < *Remaining) ? Avail : *Remaining;
++  Addr = Hi - Take;
++  Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (Take), &Addr);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  Segs[*SegCount].Phys = Addr;
++  Segs[*SegCount].Size = Take;
++  (*SegCount)++;
++  *Remaining -= Take;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++LoadShngRoot (
++  OUT EFI_PHYSICAL_ADDRESS  *OutAddr,
++  OUT UINT64                *OutSize
++  )
++{
++  EFI_STATUS             Status;
++  EFI_HANDLE             *Handles;
++  UINTN                  HandleCount;
++  UINTN                  Index;
++  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
++  EFI_BLOCK_IO_PROTOCOL  *FoundIo;
++  EFI_PHYSICAL_ADDRESS   HdrPage;
++  UINT8                  *Hdr;
++  UINT64                 ImgBytes;
++  UINT64                 AlignedBytes;
++  EFI_MEMORY_DESCRIPTOR  *Map;
++  UINTN                  MapCap;
++  UINTN                  MapSize;
++  UINTN                  MapKey;
++  UINTN                  Stride;
++  UINTN                  Offset;
++  FREE_RUN               *Runs;
++  UINTN                  RunCap;
++  UINTN                  RunCount;
++  UINTN                  MergedCount;
++  UINTN                  LargestIdx;
++  UINT64                 LargestSpan;
++  SHNG_SEG_ENTRY         Segs[SHNG_MAX_SEGS];
++  UINTN                  SegCount;
++  UINT64                 Remaining;
++  UINTN                  SegIdx;
++  UINT64                 SegOff;
++  EFI_PHYSICAL_ADDRESS   TableAddr;
++  SHNG_SEG_TABLE         *Tbl;
++  UINT64                 Done;
++  UINT64                 NextDraw;
++  UINT64                 Chunk;
++  UINT64                 AvailInSeg;
++  UINT64                 ReadBytes;
++  UINT32                 BlkSize;
++  CHAR16                 Line[96];
++
++  *OutAddr = 0;
++  *OutSize = 0;
++  Handles = NULL;
++  HandleCount = 0;
++  FoundIo = NULL;
++  ImgBytes = 0;
++  HdrPage = 0;
++  Map = NULL;
++  MapCap = 0;
++  Runs = NULL;
++  ZeroMem (Segs, sizeof (Segs));
++  SegCount = 0;
++
++  Status = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, 1, &HdrPage);
++  if (EFI_ERROR (Status)) { return Status; }
++  Hdr = (UINT8 *)(UINTN)HdrPage;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
++  if (EFI_ERROR (Status)) {
++    gBS->FreePages (HdrPage, 1);
++    return Status;
++  }
++
++  for (Index = 0; Index < HandleCount; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status) || (BlockIo == NULL) || (BlockIo->Media == NULL)) { continue; }
++    if (!BlockIo->Media->MediaPresent || !BlockIo->Media->LogicalPartition) { continue; }
++    BlkSize = BlockIo->Media->BlockSize;
++    if ((BlkSize == 0) || (BlkSize > 4096) || ((4096 % BlkSize) != 0)) { continue; }
++    ZeroMem (Hdr, 4096);
++    Status = BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, 0, 4096, Hdr);
++    if (EFI_ERROR (Status)) { continue; }
++    if (CompareMem (Hdr, "SHNGROOT", 8) != 0) { continue; }
++    UINT32 Ver = U32 (Hdr + 8);
++    UINT32 Cnt = U32 (Hdr + 12);
++    UINT64 Bytes = U64 (Hdr + 16);
++    UINT64 PartBytes = (BlockIo->Media->LastBlock + 1) * (UINT64)BlkSize;
++    if (((Ver != 1) && (Ver != 2)) || (Cnt == 0) || (Cnt > 8) ||
++        (Bytes < 0x200000ULL) || (Bytes > 0x300000000ULL) || (Bytes > PartBytes)) {
++      continue;
++    }
++    FoundIo = BlockIo;
++    ImgBytes = Bytes;
++    break;
++  }
++
++  FreePool (Handles);
++  gBS->FreePages (HdrPage, 1);
++
++  if (FoundIo == NULL) {
++    DiagDraw (L"SHNGROOT PARTITION NOT FOUND", 0);
++    return EFI_NOT_FOUND;
++  }
++
++  AlignedBytes = ALIGN_VALUE (ImgBytes, SIZE_1MB);
++  Status = GetMap (&Map, &MapCap, &MapSize, &MapKey, &Stride);
++  if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
++
++  RunCap = 512;
++  Runs = AllocatePool (RunCap * sizeof (FREE_RUN));
++  if (Runs == NULL) {
++    FreePool (Map);
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  RunCount = 0;
++  for (Offset = 0; (Offset + Stride <= MapSize) && (RunCount < RunCap); Offset += Stride) {
++    EFI_MEMORY_DESCRIPTOR *Desc = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
++    UINT64                PagesBytes;
++    if ((Desc->Type != EfiConventionalMemory) || (Desc->NumberOfPages == 0)) { continue; }
++    if (Desc->NumberOfPages > (MAX_UINT64 - Desc->PhysicalStart) / EFI_PAGE_SIZE) { continue; }
++    PagesBytes = EFI_PAGES_TO_SIZE (Desc->NumberOfPages);
++    Runs[RunCount].Base = Desc->PhysicalStart;
++    Runs[RunCount].End  = Desc->PhysicalStart + PagesBytes;
++    RunCount++;
++  }
++  FreePool (Map);
++  Map = NULL;
++
++  if (RunCount == 0) {
++    FreePool (Runs);
++    UnicodeSPrint (Line, sizeof (Line), L"NO RAM FOR SHNGROOT %lu MB", AlignedBytes >> 20);
++    DiagDraw (Line, 0);
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  // Insertion-sort runs by Base ascending, then coalesce contiguous runs.
++  for (Index = 1; Index < RunCount; Index++) {
++    FREE_RUN Cur = Runs[Index];
++    UINTN    Pos = Index;
++    while ((Pos > 0) && (Runs[Pos - 1].Base > Cur.Base)) {
++      Runs[Pos] = Runs[Pos - 1];
++      Pos--;
++    }
++    Runs[Pos] = Cur;
++  }
++  MergedCount = 0;
++  for (Index = 0; Index < RunCount; Index++) {
++    if ((MergedCount > 0) && (Runs[Index].Base <= Runs[MergedCount - 1].End)) {
++      if (Runs[Index].End > Runs[MergedCount - 1].End) {
++        Runs[MergedCount - 1].End = Runs[Index].End;
++      }
++    } else {
++      Runs[MergedCount++] = Runs[Index];
++    }
++  }
++  RunCount = MergedCount;
++
++  LargestIdx = 0;
++  LargestSpan = 0;
++  for (Index = 0; Index < RunCount; Index++) {
++    UINT64 Span = Runs[Index].End - Runs[Index].Base;
++    if (Span > LargestSpan) {
++      LargestSpan = Span;
++      LargestIdx = Index;
++    }
++  }
++
++  Remaining = AlignedBytes;
++
++  // Pass 1: High banks (>= 0x400000000ULL, excluding LargestIdx).
++  for (Index = RunCount; Index > 0; Index--) {
++    UINTN I = Index - 1;
++    if ((I == LargestIdx) || (Runs[I].Base < 0x400000000ULL)) { continue; }
++    (VOID)TryAllocShngRun (Runs[I].Base, Runs[I].End, SIZE_16MB, SIZE_32MB,
++                           &Remaining, Segs, &SegCount, SHNG_MAX_SEGS - 1);
++    if (Remaining == 0) { break; }
++  }
++
++  // Pass 2: Low banks (< 0x100000000ULL, excluding LargestIdx) leaving 64 MiB for UEFI DXE/USB.
++  if (Remaining > 0) {
++    for (Index = RunCount; Index > 0; Index--) {
++      UINTN I = Index - 1;
++      if ((I == LargestIdx) || (Runs[I].Base >= 0x100000000ULL)) { continue; }
++      (VOID)TryAllocShngRun (Runs[I].Base, Runs[I].End, SIZE_64MB, SIZE_64MB,
++                             &Remaining, Segs, &SegCount, SHNG_MAX_SEGS - 1);
++      if (Remaining == 0) { break; }
++    }
++  }
++
++  // Pass 3: Any other secondary banks between 4 GiB and 16 GiB (excluding LargestIdx).
++  if (Remaining > 0) {
++    for (Index = RunCount; Index > 0; Index--) {
++      UINTN I = Index - 1;
++      if ((I == LargestIdx) || (Runs[I].Base < 0x100000000ULL) || (Runs[I].Base >= 0x400000000ULL)) { continue; }
++      (VOID)TryAllocShngRun (Runs[I].Base, Runs[I].End, SIZE_32MB, SIZE_32MB,
++                             &Remaining, Segs, &SegCount, SHNG_MAX_SEGS - 1);
++      if (Remaining == 0) { break; }
++    }
++  }
++
++  // Pass 4: Remainder at top of LargestIdx.
++  if (Remaining > 0) {
++    Status = TryAllocShngRun (Runs[LargestIdx].Base, Runs[LargestIdx].End, 0, Remaining,
++                              &Remaining, Segs, &SegCount, SHNG_MAX_SEGS);
++    if (EFI_ERROR (Status) || (Remaining > 0)) {
++      FreePool (Runs);
++      FreeShngSegs (Segs, SegCount);
++      UnicodeSPrint (Line, sizeof (Line), L"NO RAM FOR SHNGROOT %lu MB (REM %lu)", AlignedBytes >> 20, Remaining >> 20);
++      DiagDraw (Line, 0);
++      return EFI_ERROR (Status) ? Status : EFI_OUT_OF_RESOURCES;
++    }
++  }
++
++  FreePool (Runs);
++  Runs = NULL;
++
++  BlkSize = FoundIo->Media->BlockSize;
++  Done = 0;
++  NextDraw = 0;
++  SegIdx = 0;
++  SegOff = 0;
++  UnicodeSPrint (Line, sizeof (Line), L"SHNGROOT 0%% (0/%lu MB) %lu SEGS", ImgBytes >> 20, (UINT64)SegCount);
++  DiagDraw (Line, 0);
++  Print (L"DARWINBOOT: loading SHNGROOT %lu MiB across %lu segments:\n", ImgBytes >> 20, (UINT64)SegCount);
++  for (Index = 0; Index < SegCount; Index++) {
++    Print (L"DARWINBOOT: SHNGROOT seg[%lu] pa=0x%lx sz=0x%lx\n", (UINT64)Index, Segs[Index].Phys, Segs[Index].Size);
++  }
++
++  while (Done < ImgBytes) {
++    while ((SegIdx < SegCount) && (SegOff >= Segs[SegIdx].Size)) {
++      SegIdx++;
++      SegOff = 0;
++    }
++    if (SegIdx >= SegCount) {
++      FreeShngSegs (Segs, SegCount);
++      return EFI_DEVICE_ERROR;
++    }
++    AvailInSeg = Segs[SegIdx].Size - SegOff;
++    Chunk = ImgBytes - Done;
++    if (Chunk > AvailInSeg) { Chunk = AvailInSeg; }
++    if (Chunk > SIZE_8MB) { Chunk = SIZE_8MB; }
++    ReadBytes = ALIGN_VALUE (Chunk, BlkSize);
++    Status = FoundIo->ReadBlocks (FoundIo, FoundIo->Media->MediaId, Done / BlkSize, (UINTN)ReadBytes,
++                                  (VOID *)(UINTN)(Segs[SegIdx].Phys + SegOff));
++    if (EFI_ERROR (Status)) {
++      UnicodeSPrint (Line, sizeof (Line), L"SHNGROOT READ ERR @ %lu MB: %r", Done >> 20, Status);
++      DiagDraw (Line, 1);
++      FreeShngSegs (Segs, SegCount);
++      return Status;
++    }
++    Done += Chunk;
++    SegOff += Chunk;
++    if ((Done >= NextDraw) || (Done == ImgBytes)) {
++      UINT64 Pct = (Done * 100ULL) / ImgBytes;
++      UnicodeSPrint (Line, sizeof (Line), L"SHNGROOT %lu%% (%lu/%lu MB)   ", Pct, Done >> 20, ImgBytes >> 20);
++      DiagDraw (Line, 0);
++      NextDraw = Done + SIZE_256MB;
++    }
++  }
++
++  for (Index = 0; Index < SegCount; Index++) {
++    DarwinFlush (Segs[Index].Phys, Segs[Index].Size);
++  }
++
++  if (SegCount == 1) {
++    *OutAddr = Segs[0].Phys;
++    *OutSize = ImgBytes;
++    Print (L"DARWINBOOT: SHNGROOT loaded OK (1 seg pa=0x%lx size=0x%lx)\n", Segs[0].Phys, ImgBytes);
++  } else {
++    TableAddr = 0;
++    Status = gBS->AllocatePages (AllocateAnyPages, EfiReservedMemoryType, 1, &TableAddr);
++    if (EFI_ERROR (Status)) {
++      FreeShngSegs (Segs, SegCount);
++      return Status;
++    }
++    Tbl = (SHNG_SEG_TABLE *)(UINTN)TableAddr;
++    ZeroMem (Tbl, EFI_PAGE_SIZE);
++    CopyMem (Tbl->Magic, "SHNGSEG1", 8);
++    Tbl->Version = 1;
++    Tbl->Count = (UINT32)SegCount;
++    Tbl->TotalBytes = ImgBytes;
++    CopyMem (Tbl->Segs, Segs, SegCount * sizeof (SHNG_SEG_ENTRY));
++    DarwinFlush (TableAddr, EFI_PAGE_SIZE);
++    *OutAddr = TableAddr;
++    *OutSize = ImgBytes;
++    UnicodeSPrint (Line, sizeof (Line), L"SHNGROOT %lu SEGS OK        ", (UINT64)SegCount);
++    DiagDraw (Line, 0);
++    Print (L"DARWINBOOT: SHNGROOT loaded OK (%lu segs table=0x%lx size=0x%lx)\n",
++           (UINT64)SegCount, TableAddr, ImgBytes);
++  }
++  return EFI_SUCCESS;
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -794,6 +1243,9 @@ Boot (
+   UINTN                           RamdiskExpandedSize;
+   BOOLEAN                         RamdiskPacked;
+   BOOLEAN                         KeepPacked;
++  BOOLEAN                         UsbRoot;
++  UINT64                          OrigWindowSize;
++  UINT64                          RequestedMemGb;
+   UINTN                           TrustCacheOffset;
+   UINT64                          TrustCacheAddress;
+   UINTN                           AddonOffset;
+@@ -802,6 +1254,9 @@ Boot (
+   UINTN                           PolicySize;
+   UINTN                           PolicyOffset;
+   UINT64                          PolicyAddress;
++  UINTN                           RootImageOffset;
++  EFI_PHYSICAL_ADDRESS            RootImageAddr;
++  UINT64                          RootImageSize;
+   DARWIN_BOOT_ARGS                *Args;
+   EFI_MEMORY_DESCRIPTOR           *Map;
+   UINTN                           Capacity;
+@@ -826,8 +1281,10 @@ Boot (
+   UINTN                           OutsideCount;
+   UINT64                          OutsideBytes;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
++  CONST CHAR16                    *FailStep;
+ 
+   (VOID)This;
++  FailStep = L"validate";
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       (DarwinCurrentEl () != 4)) {
+@@ -856,6 +1313,9 @@ Boot (
+   AddonSize = 0;
+   Policies = NULL;
+   PolicySize = 0;
++  RootImageOffset = MAX_UINTN;
++  RootImageAddr = 0;
++  RootImageSize = 0;
+   TreePath = NULL;
+   Map = NULL;
+   Address = 0;
+@@ -868,8 +1328,10 @@ Boot (
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = Fs->OpenVolume (Fs, &Root);
+   if (EFI_ERROR (Status)) { return Status; }
++  FailStep = L"ReadKernel";
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  FailStep = L"ParseKernel";
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Length = StrSize (Request->KernelPath);
+@@ -877,6 +1339,7 @@ Boot (
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".adt");
++  FailStep = L"ReadAdt";
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &Tree, &TreeSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Offset = 0;
+@@ -884,6 +1347,7 @@ Boot (
+   TrustCacheOffset = MAX_UINTN;
+   AddonOffset = MAX_UINTN;
+   PolicyOffset = MAX_UINTN;
++  RootImageOffset = MAX_UINTN;
+   WindowSize = 0;
+   KeepPacked = FALSE;
+   ExcludedOffset = MAX_UINTN;
+@@ -892,9 +1356,33 @@ Boot (
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  FailStep = L"AdtNode";
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &RootImageOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
++  OrigWindowSize = WindowSize;
++  UsbRoot = FALSE;
++  RequestedMemGb = 0;
++  {
++    CONST CHAR8 *P = CommandLine;
++    while (*P != '\0') {
++      while (*P == ' ' || *P == '\t') { P++; }
++      if ((AsciiStrnCmp (P, "gaokun-usb-root=1", 17) == 0) &&
++          ((P[17] == '\0') || (P[17] == ' ') || (P[17] == '\t'))) {
++        UsbRoot = TRUE;
++      } else if ((AsciiStrnCmp (P, "gaokun-mem-gb=", 14) == 0) &&
++                 (P[14] >= '1') && (P[14] <= '6') &&
++                 ((P[15] == '\0') || (P[15] == ' ') || (P[15] == '\t'))) {
++        RequestedMemGb = (UINT64)(P[14] - '0');
++      }
++      while ((*P != '\0') && (*P != ' ') && (*P != '\t')) { P++; }
++    }
++    if (RequestedMemGb >= 2) {
++      WindowSize = LShiftU64 (RequestedMemGb, 30);
++    } else if (UsbRoot && (WindowSize < 0x180000000ULL)) {
++      WindowSize = 0x180000000ULL;
++    }
++  }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+   if (Request->Ramdisk != NULL) {
+     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
+@@ -954,19 +1442,72 @@ Boot (
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+   }
++  FailStep = L"ReadBootVideo";
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  //
++  // On ARM64 XNU (pexpert/arm/pe_init.c PE_create_console), v_display == 0
++  // selects kPETextMode so verbose (-v) console output renders onto the
++  // mapped framebuffer (v_baseAddr), whereas v_display != 0 stays in
++  // kPEGraphicsMode (logo only, suppressing text output).
++  //
++  {
++    CONST CHAR8 *P = CommandLine;
++    while (*P != '\0') {
++      while (*P == ' ' || *P == '\t') { P++; }
++      if ((P[0] == '-') && (P[1] == 'v') && ((P[2] == '\0') || (P[2] == ' ') || (P[2] == '\t'))) {
++        Video[1] = 0;
++        break;
++      }
++      while ((*P != '\0') && (*P != ' ') && (*P != '\t')) { P++; }
++    }
++  }
++  if (RootImageOffset != MAX_UINTN) {
++    if ((U64 ((UINT8 *)Tree + RootImageOffset) != 0) || (U64 ((UINT8 *)Tree + RootImageOffset + 8) != 0)) {
++      FailStep = L"RootImageAdt";
++      Status = EFI_COMPROMISED_DATA;
++      goto Fail;
++    }
++    if (UsbRoot) {
++      Print (L"DARWINBOOT: gaokun-usb-root=1 -> skip SHNGROOT copy, target owned=0x%lx\n", (UINT64)WindowSize);
++    } else {
++      FailStep = L"LoadShngRoot";
++      Status = LoadShngRoot (&RootImageAddr, &RootImageSize);
++      if (EFI_ERROR (Status)) { goto Fail; }
++    }
++  }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   if (ExcludedOffset == MAX_UINTN) {
++    FailStep = L"AllocateWindow";
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
++    if (EFI_ERROR (Status) && (WindowSize > OrigWindowSize)) {
++      UINT64 FallbackSizes[4];
++      UINTN  FbIdx;
++      FallbackSizes[0] = 0x140000000ULL;
++      FallbackSizes[1] = 0x100000000ULL;
++      FallbackSizes[2] = 0xC0000000ULL;
++      FallbackSizes[3] = OrigWindowSize;
++      for (FbIdx = 0; FbIdx < 4; FbIdx++) {
++        if ((FallbackSizes[FbIdx] > 0) && (FallbackSizes[FbIdx] < WindowSize)) {
++          Status = AllocateWindow (&Kernel, FallbackSizes[FbIdx], &Address);
++          if (!EFI_ERROR (Status)) {
++            WindowSize = FallbackSizes[FbIdx];
++            Print (L"DARWINBOOT: stepped down owned window to 0x%lx\n", (UINT64)WindowSize);
++            break;
++          }
++        }
++      }
++    }
+     Allocated = WindowSize;
+   } else {
++    FailStep = L"AllocateSpan";
+     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
+     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+     Allocated = HeadSize;
+   }
+   if (EFI_ERROR (Status)) { goto Fail; }
++  FailStep = L"Finish";
+   PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+   ArgsAddress = Layout.Args;
+   TreeAddress = Layout.Tree;
+@@ -1022,6 +1563,10 @@ Boot (
+     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
+     FreePool (Policies); Policies = NULL;
+   }
++  if (RootImageAddr != 0) {
++    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootImageOffset), RootImageAddr);
++    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootImageOffset + 8), RootImageSize);
++  }
+   FreePool (Image); Image = NULL;
+   FreePool (Tree); Tree = NULL;
+   FreePool (TreePath); TreePath = NULL;
+@@ -1155,7 +1700,15 @@ Fail:
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
+-  Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
++  if (RootImageAddr != 0) { gBS->FreePages (RootImageAddr, EFI_SIZE_TO_PAGES (ALIGN_VALUE (RootImageSize, SIZE_1MB))); }
++  if (gST->ConOut != NULL) { gST->ConOut->ClearScreen (gST->ConOut); }
++  Print (L"DARWINBOOT: boot refused at [%s]: %r; firmware retained\n", FailStep, Status);
++  {
++    CHAR16 FailLine[96];
++    UnicodeSPrint (FailLine, sizeof (FailLine), L"FAIL %s: %r", FailStep, Status);
++    DiagDraw (FailLine, 0);
++  }
++  gBS->Stall (5 * 1000 * 1000);
+   return Status;
+ }
+ 

@@ -1,0 +1,193 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7213,6 +7213,10 @@
+ volatile int native_gpu_addon3_status = -1;
+ volatile int native_gpu_addon4_stage = 0;
+ volatile int native_gpu_addon4_status = -1;
++volatile int native_gpu_addon5_stage = 0;
++volatile int native_gpu_addon5_status = -1;
++volatile int native_gpu_addon6_stage = 0;
++volatile int native_gpu_addon6_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -7677,6 +7681,22 @@
+ 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+ 	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
+ 	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	uint32_t gaokun_bt = 0, gaokun_wifi = 0, gaokun_cam = 0;
++	if ((PE_parse_boot_argn("gaokun-bt", &gaokun_bt, sizeof(gaokun_bt)) && gaokun_bt == 1) ||
++	    (PE_parse_boot_argn("gaokun-wifi", &gaokun_wifi, sizeof(gaokun_wifi)) && gaokun_wifi >= 1)) {
++		static const char bt_xpc_source[] = "/private/var/ngpu/bt-xpc", bt_xpc_point[] = "/System/Library/xpc";
++		native_gpu_addon_mount(p, scratch, 0xc00, bt_xpc_source, sizeof(bt_xpc_source), bt_xpc_point, sizeof(bt_xpc_point),
++		    "/System/Library/xpc/extensions.plist", "/System/Library/xpc/launchd.plist",
++		    &native_gpu_addon5_stage, &native_gpu_addon5_status);
++		printf("gaokun bt: launchd cache mount stage=%d status=%d\n", native_gpu_addon5_stage, native_gpu_addon5_status);
++	}
++	if (PE_parse_boot_argn("gaokun-cam", &gaokun_cam, sizeof(gaokun_cam)) && (gaokun_cam & 16U) != 0U) {
++		static const char cam_source[] = "/private/var/ngpu/cam", cam_point[] = "/System/Library/MediaCapture";
++		native_gpu_addon_mount(p, scratch, 0xe00, cam_source, sizeof(cam_source), cam_point, sizeof(cam_point),
++		    "/System/Library/MediaCapture", "/System/Library/MediaCapture/H10ISP.mediacapture",
++		    &native_gpu_addon6_stage, &native_gpu_addon6_status);
++		printf("gaokun cam: MediaCapture mount stage=%d status=%d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1323,7 +1323,9 @@
+ 	if (error) {
+ lookup_error:
+ #if CONFIG_UNION_MOUNTS
+-		if ((error == ENOENT) &&
++		if ((error == ENOENT ||
++		    ((error == EROFS || error == EJUSTRETURN) && (cnp->cn_flags & ISLASTCN) &&
++		    dp->v_mount != NULL && (dp->v_mount->mnt_flag & MNT_RDONLY))) &&
+ 		    (dp->v_mount != NULL) &&
+ 		    (dp->v_mount->mnt_flag & MNT_UNION)) {
+ 			tdp = dp;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -80,6 +80,7 @@
+ #include <sys/reason.h>
+ #include <sys/uio_internal.h>
+ #include <sys/vnode_internal.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ 
+ 
+@@ -1227,12 +1228,53 @@
+ 	return error;
+ }
+ 
++volatile int gaokun_bt_exec_trace[8] = {0};
++volatile int gaokun_wifi_exec_trace[4] = {0};
++
++static int
++gaokun_bt_classify_vnode(struct vnode *vp)
++{
++	static const char *const watched[] = {
++		"/private/var/ngpu/bt-bin/BlueTool",
++		"/private/var/ngpu/bt-bin/bluetoothd",
++		"/usr/sbin/bluetoothd",
++		"/private/var/ngpu/wifi-bin/unixnu-wpa_supplicant",
++	};
++	uint32_t bt = 0, wf = 0;
++	char path[96];
++	int length = sizeof(path);
++	const int bt_on = PE_parse_boot_argn("gaokun-bt", &bt, sizeof(bt)) && bt == 1;
++	const int wf_on = PE_parse_boot_argn("gaokun-wifi", &wf, sizeof(wf)) && wf >= 1;
++	if (!vp || (!bt_on && !wf_on)) {
++		return 0;
++	}
++	if (vn_getpath(vp, path, &length) != 0) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(watched) / sizeof(watched[0]); i++) {
++		if (strcmp(path, watched[i]) == 0) {
++			return (int)i + 1;
++		}
++	}
++	return 0;
++}
++
++int gaokun_bt_exec_exempt(struct vnode *vp);
++int
++gaokun_bt_exec_exempt(struct vnode *vp)
++{
++	const int kind = gaokun_bt_classify_vnode(vp);
++	return (kind == 1 || kind == 2 || kind == 4) ? 1 : 0;
++}
++
+ int
+ mac_vnode_check_exec(vfs_context_t ctx, struct vnode *vp,
+     struct image_params *imgp)
+ {
+ 	kauth_cred_t cred;
+ 	int error = 0;
++	const int gaokun_kind = gaokun_bt_classify_vnode(vp);
++	const int gaokun_exempt = (gaokun_kind == 1 || gaokun_kind == 2 || gaokun_kind == 4);
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -1260,7 +1299,7 @@
+ 			}
+ 
+ 			mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
+-			if (hook == NULL) {
++			if (hook == NULL || (gaokun_exempt && strcmp(mpc->mpc_name, "Sandbox") == 0)) {
+ 				continue;
+ 			}
+ 
+@@ -1281,7 +1320,7 @@
+ 				}
+ 
+ 				mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
+-				if (hook == NULL) {
++				if (hook == NULL || (gaokun_exempt && strcmp(mpc->mpc_name, "Sandbox") == 0)) {
+ 					continue;
+ 				}
+ 
+@@ -1298,6 +1336,19 @@
+ 		}
+ 	}
+ 	VFS_KERNEL_DEBUG_END1(41, vp);
+ 
++	if (gaokun_kind == 1) {
++		__atomic_add_fetch(&gaokun_bt_exec_trace[0], 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&gaokun_bt_exec_trace[1], error, __ATOMIC_RELAXED);
++	} else if (gaokun_kind == 2) {
++		__atomic_add_fetch(&gaokun_bt_exec_trace[2], 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&gaokun_bt_exec_trace[3], error, __ATOMIC_RELAXED);
++	} else if (gaokun_kind == 3) {
++		__atomic_add_fetch(&gaokun_bt_exec_trace[4], 1, __ATOMIC_RELAXED);
++	} else if (gaokun_kind == 4) {
++		__atomic_add_fetch(&gaokun_wifi_exec_trace[0], 1, __ATOMIC_RELAXED);
++		__atomic_store_n(&gaokun_wifi_exec_trace[1], error, __ATOMIC_RELAXED);
++	}
++
+ 	return error;
+ }
+@@ -1431,5 +1482,18 @@
+ 		kfree_data(fatal_failure_desc, fatal_failure_desc_len);
+ 	}
+ 
++	if (vp != NULL) {
++		const int gaokun_sig_kind = gaokun_bt_classify_vnode(vp);
++		if (gaokun_sig_kind == 2) {
++			__atomic_add_fetch(&gaokun_bt_exec_trace[5], 1, __ATOMIC_RELAXED);
++			__atomic_store_n(&gaokun_bt_exec_trace[6], error, __ATOMIC_RELAXED);
++		} else if (gaokun_sig_kind == 1) {
++			__atomic_add_fetch(&gaokun_bt_exec_trace[7], 1, __ATOMIC_RELAXED);
++		} else if (gaokun_sig_kind == 4) {
++			__atomic_add_fetch(&gaokun_wifi_exec_trace[2], 1, __ATOMIC_RELAXED);
++			__atomic_store_n(&gaokun_wifi_exec_trace[3], error, __ATOMIC_RELAXED);
++		}
++	}
++
+ 	return error;
+ }
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -898,11 +898,16 @@
+ // entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
+ // AMFI ignores its own amfi_* boot arguments, so the check is cleared here when the board asks for it. An option of the
+ // instrumented board only: the boot argument, not the default, decides.
++int gaokun_bt_exec_exempt(struct vnode *vp);
++
+ int
+ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ {
+ 	uint32_t skip = 0;
+ 	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
++		return 0;
++	}
++	if (gaokun_bt_exec_exempt(imgp->ip_vp)) {
+ 		return 0;
+ 	}
+ 	char *fatal_failure_desc = NULL;

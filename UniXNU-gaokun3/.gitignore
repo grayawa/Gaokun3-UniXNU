@@ -1,0 +1,17 @@
+unixnu.lock
+local.toml
+.cache/
+__pycache__/
+*.py[cod]
+*.ipsw
+*.img
+*.raw
+*.raw.gz
+*.efi
+*.macho*
+*.trustcache
+*.dmg
+*.log
+*.HEIC
+*.o
+*.a

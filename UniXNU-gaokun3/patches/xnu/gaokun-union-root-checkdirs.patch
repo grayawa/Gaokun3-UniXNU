@@ -1,0 +1,26 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2511,6 +2511,10 @@ checkdirs_callback(proc_t p, void * arg)
+ 	 * First, with the proc_fdlock held, check to see if we will need
+ 	 * to do any work.  If not, we will get out fast.
+ 	 */
++	if (p == kernproc && olddp == rootvnode) {
++		return PROC_RETURNED;
++	}
++
+ 	proc_fdlock(p);
+ 	if (fdp->fd_cdir != olddp && fdp->fd_rdir != olddp) {
+ 		proc_fdunlock(p);
+@@ -2607,6 +2611,11 @@ checkdirs(vnode_t olddp, vfs_context_t ctx)
+ 		tvp = rootvnode;
+ 		rootvnode = newdp;
+ 		lck_rw_unlock_exclusive(&rootvnode_rw_lock);
++		proc_fdlock(kernproc);
++		if (kernproc->p_fd.fd_cdir == olddp) {
++			kernproc->p_fd.fd_cdir = newdp;
++		}
++		proc_fdunlock(kernproc);
+ 		vnode_rele(tvp);
+ 	}
+ 

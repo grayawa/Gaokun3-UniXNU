@@ -1,0 +1,5 @@
+[[source]]
+name = "sc8280xp"
+kind = "soc"
+git = "file:///mnt/x/Gaokun3-UniXNU/UniXNU-sc8280xp-common"
+commit = "e145b8b5d5e0dc86b83ef09a2f3c06b6dee11d31"

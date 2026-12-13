@@ -1,0 +1,35 @@
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -695,6 +695,13 @@
+ 	vm_kernel_addrhash_salt = early_random();
+ 	vm_kernel_addrhash_salt_ext = early_random();
+ 
++#if defined(XNU_SOURCE_CORECRYPTO14)
++	{
++		extern void source_corecrypto14_bootstrap(void);
++		kernel_bootstrap_log("source_corecrypto14_bootstrap");
++		source_corecrypto14_bootstrap();
++	}
++#endif
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -431,7 +431,8 @@
+ extern kern_return_t corecrypto_kext_start(kmod_info_t *, void *);
+ SECURITY_READ_ONLY_LATE(kern_return_t) source_corecrypto14_status = KERN_FAILURE;
+ 
+-static void
++void source_corecrypto14_bootstrap(void);
++void
+ source_corecrypto14_bootstrap(void)
+ {
+ 	static kmod_info_t info = {
+@@ -450,5 +451,5 @@
+ 		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
+ 	}
+ }
+-STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, source_corecrypto14_bootstrap);
++/* Called before PE_init_iokit() in startup.c so g_crypto_funcs is ready for IOPlatformExpertDevice::generatePlatformUUID */
+ #endif

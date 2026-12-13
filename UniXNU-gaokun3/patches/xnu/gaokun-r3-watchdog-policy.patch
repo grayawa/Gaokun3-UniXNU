@@ -1,0 +1,13 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8197,6 +8197,10 @@
+ 	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
++#else
++	extern int gaokun_boot_watchdog_policy(void *, uint64_t);
++	int policy_error = gaokun_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++	if (policy_error) panic("gaokun watchdog launch policy failed: %d", policy_error);
+ #endif
+ #endif
+ #if CONFIG_MEMORYSTATUS

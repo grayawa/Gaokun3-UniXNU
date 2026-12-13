@@ -1,0 +1,90 @@
+diff --git a/emit_prelink.py b/emit_prelink.py
+index 173c741..8ee99d0 100644
+--- a/emit_prelink.py
++++ b/emit_prelink.py
+@@ -249,6 +249,8 @@ def emit(native_data, original_data, roots, slide, early_security_init=None):
+     index_at = new_offset(index_va, index_size)
+     struct.pack_into(f'<{len(headers)}Q', output, index_at, *headers)
+     report['sparse_index'] = {'va': index_va, 'size': index_size, 'fileoff': index_at, 'headers': headers, 'abi': 1}
++    excluded = {root[1:] for root in roots if root.startswith('!')}
++    root_ids = {root for root in roots if not root.startswith('!')}
+     selected_entries = []
+     for identifier in [*report['kernel_interfaces'], *report['components'], *report['codeless_components']]:
+         entry = copy.deepcopy(entries[identifier])
+@@ -256,12 +258,27 @@ def emit(native_data, original_data, roots, slide, early_security_init=None):
+             raise ValueError('Refuse an initializer supplied by input metadata')
+         if identifier in early_security_init:
+             entry['_NativePrelinkEarlySecurityInit'] = early_security_init[identifier] + slide
++        # Drop dependency personalities (matches fileset_emit.py:140) and dead x86_64 metadata
++        if identifier not in root_ids:
++            entry.pop('IOKitPersonalities', None)
++        entry.pop('IOKitPersonalities_x86_64', None)
++        entry.pop('OSBundleLibraries_x86_64', None)
++        # Defer IOUSBHostFamily resource matching until board USB driver publishes GaokunUSBReady,
++        # and drop AppleUSBHostResourcesTypeC (requires excluded AppleSMC).
++        if identifier == 'com.apple.iokit.IOUSBHostFamily' and isinstance(entry.get('IOKitPersonalities'), dict):
++            entry['IOKitPersonalities'].pop('AppleUSBHostResourcesTypeC', None)
++            res = entry['IOKitPersonalities'].get('AppleUSBHostResources')
++            if isinstance(res, dict):
++                res['IOResourceMatch'] = 'GaokunUSBReady'
++        if excluded and isinstance(entry.get('OSBundleLibraries'), dict):
++            for ex in excluded:
++                entry['OSBundleLibraries'].pop(ex, None)
+         for key in ('_PrelinkExecutableLoadAddr', '_PrelinkExecutableSourceAddr', '_PrelinkKmodInfo'):
+             if entry.get(key):
+                 entry[key] += slide
+         selected_entries.append(entry)
+     new_base = next(s['va'] for s in new_segments if s['name'] == '__PRELINK_TEXT')
+-    offsets = [b['new_site'] - new_base for b in report['bindings']]
++    offsets = [b['new_site'] - new_base for b in report['bindings'] if b['kind'] != 'excluded']
+     if any(not 0 <= offset <= 0xffffffff for offset in offsets):
+         raise ValueError('Rebased KASLR offset cannot fit original 32-bit format')
+     new_metadata = {'_PrelinkInfoDictionary': selected_entries,
+diff --git a/native_prelink.py b/native_prelink.py
+index 3ff3095..755ad7e 100644
+--- a/native_prelink.py
++++ b/native_prelink.py
+@@ -143,11 +143,12 @@ def plan(native_data, original_data, roots, slide):
+         if identifier in entries:
+             raise ValueError('Duplicate prelink identifier')
+         entries[identifier] = entry
++    excluded = {root[1:] for root in roots if root.startswith('!')}
+     selected, interfaces = set(), set()
+-    pending = list(roots)
++    pending = [root for root in roots if not root.startswith('!')]
+     while pending:
+         identifier = pending.pop()
+-        if identifier in selected or identifier in interfaces:
++        if identifier in selected or identifier in interfaces or identifier in excluded:
+             continue
+         if identifier not in entries:
+             raise ValueError(f'Missing declared dependency {identifier}')
+@@ -177,8 +178,8 @@ def plan(native_data, original_data, roots, slide):
+         entry = entries[identifier]
+         executable_keys = ('CFBundleExecutable', '_PrelinkExecutableLoadAddr',
+             '_PrelinkExecutableSourceAddr', '_PrelinkExecutableSize', '_PrelinkKmodInfo')
+-        if any(key in entry for key in executable_keys) or not isinstance(entry.get('IOKitPersonalities'), dict) or not entry['IOKitPersonalities']:
+-            raise ValueError('Codeless component must contain personalities and no executable fields: ' + identifier)
++        if any(key in entry for key in executable_keys):
++            raise ValueError('Codeless component must contain no executable fields: ' + identifier)
+     owned.sort(key=lambda item: item[:3])
+     for left, right in zip(owned, owned[1:]):
+         if left[1] > right[0]:
+@@ -213,10 +214,14 @@ def plan(native_data, original_data, roots, slide):
+         target, = struct.unpack_from('<Q', original_data, backed_offset(parent, site, 8, len(original_data)))
+         destination = owner(target)
+         if destination:
+-            if destination[2] not in selected:
++            if destination[2] in excluded:
++                replacement = 0
++                kind = 'excluded'
++            elif destination[2] not in selected:
+                 raise ValueError(f'Undeclared pointer dependency {destination[2]} from {source[2]}')
+-            replacement = target + slide
+-            kind = 'component'
++            else:
++                replacement = target + slide
++                kind = 'component'
+         else:
+             replacement = unique_kernel_binding(target, original_symbols, native_symbols)
+             if not any(s['va'] <= replacement < s['va'] + s['size'] for s in native['segments']):

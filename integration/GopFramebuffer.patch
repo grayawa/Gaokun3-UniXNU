@@ -1,0 +1,13 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a654ed8..3dad58b 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1006,7 +1006,7 @@ public:
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             valid=width==video.v_width && height==video.v_height;
+             if(valid) {
+-                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
++                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=(video.v_display==1 || video.v_display==0);
+                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.

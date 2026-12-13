@@ -1,0 +1,36 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8021,8 +8021,31 @@
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+-	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+-	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
++	/* Large Data media can still be publishing their APFS volume in IOKit.
++	 * Retry discovery only. Never repeat mount or relax the UUID checks. */
++	unsigned int nvme_mode = 0;
++	PE_parse_boot_argn("gaokun-nvme", &nvme_mode, sizeof(nvme_mode));
++	unsigned int remaining = (nvme_mode == 13 || nvme_mode == 14) ? 100 : 0;
++	while (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
++	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) {
++		if (!remaining) {
++			extern void gaokun_snapshot_data_media(const char *);
++			gaokun_snapshot_data_media(XNU_OWNER_DATA_VOLUME_UUID);
++			error = ENOENT;
++			goto done;
++		}
++		--remaining;
++		struct timespec wait = { .tv_sec = 0, .tv_nsec = 50000000 };
++		msleep(&device, NULL, PWAIT, "gaokun-data", &wait);
++	}
++	/* Diagnostic only. Never mount the small control container as writable Data. */
++	if (nvme_mode == 14) {
++		extern void gaokun_snapshot_data_media(const char *);
++		gaokun_snapshot_data_media(XNU_OWNER_DATA_VOLUME_UUID);
++		strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
++		error = ENOTSUP;
++		goto done;
++	}
+ 	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
+ #else

@@ -1,0 +1,29 @@
+/dts-v1/;
+/include/ "sc8280xp.dtsi"
+
+/ {
+    model = "Huawei MateBook E Go (gaokun3)";
+    compatible = "huawei,gaokun3", "qcom,sc8280xp";
+
+    // 14 GiB contiguous DRAM span (0x80000000 .. 0x400000000).
+    // Hardware UEFI memory map verified 12 GiB contiguous free RAM at 0xFFFFF000 + 0x300001000,
+    // and Display Reserved at 0xC6200000 (36 MiB).
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x3 0x80000000>;
+    };
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn6855-bt";
+        unixnu,adt-name = "bluetooth";
+        status = "okay";
+    };
+
+    wlan {
+        device_type = "wlan";
+        compatible = "qcom,wcn6855";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+};

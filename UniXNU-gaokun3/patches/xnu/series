@@ -1,0 +1,8 @@
+gaokun-ram-root-personality.patch
+gaokun-r3-watchdog-policy.patch
+gaokun-audio-addon-mount.patch
+gaokun-bt-service-mount.patch
+gaokun-crash-trace.patch
+gaokun-dram-ucnormal-dczva.patch
+gaokun-union-root-checkdirs.patch
+gaokun-data-discovery.patch

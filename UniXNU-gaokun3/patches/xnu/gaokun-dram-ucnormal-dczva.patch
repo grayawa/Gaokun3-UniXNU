@@ -1,0 +1,113 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -5826,25 +5826,26 @@
+ 
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+-		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
+-		// Device-nGnRnE. On H14+, accesses to them can be reordered by
+-		// AP, while preserving the security benefits of using device
+-		// mapping against side-channel attacks. On pre-H14 platforms,
+-		// the accesses will still be strongly ordered.
++		// Uncached DRAM on SC8280XP must be Normal Non-Cacheable so user DC ZVA
++		// and unaligned stores succeed; keep MMIO strictly Device memory.
+ 		if (is_dram_addr(pa)) {
+-			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);
+ 		}
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_RT:
+-		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_RT);
++		if (is_dram_addr(pa)) {
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
++		} else {
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_RT);
++		}
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_POSTED:
+ 		if (is_dram_addr(pa)) {
+-			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED);
+ 		}
+@@ -5852,19 +5853,21 @@
+ 		break;
+ 	case VM_WIMG_POSTED_REORDERED:
+ 		if (is_dram_addr(pa)) {
+-			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_REORDERED);
+ 		}
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_POSTED_COMBINED_REORDERED:
+-		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++		if (is_dram_addr(pa)) {
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
++		} else {
++			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
+ #if HAS_FEAT_XS
+-		if (!is_dram_addr(pa)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED_XS);
+-		}
+ #endif /* HAS_FEAT_XS */
++		}
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1504,15 +1504,42 @@
+  */
+ 
+ 
++uint64_t gaokun_dczva_emul_count = 0;
++
+ static int
+ handle_alignment_fault_from_user(arm_saved_state_t *state, kern_return_t *vmfr)
+ {
+-	int ret = -1;
+-
+-#pragma unused (state)
+ #pragma unused (vmfr)
+-
+-	return ret;
++	uint64_t pc = get_saved_state_pc(state);
++	if (pc < 0x1000ULL || (pc & 3ULL) != 0) {
++		return -1;
++	}
++	uint32_t instr = 0;
++	if (copyin((user_addr_t)pc, (char *)&instr, sizeof(instr)) != 0) {
++		return 0;
++	}
++	if ((instr & 0xffffffe0U) == 0xd50b7420U) {
++		uint64_t dczid = 0;
++		__asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
++		if (dczid & (1ULL << 4)) {
++			return -1;
++		}
++		uint64_t bsize = 4ULL << (dczid & 0xfULL);
++		if (bsize < 4ULL || bsize > 256ULL) {
++			return -1;
++		}
++		unsigned rt = instr & 0x1fU;
++		uint64_t addr = (rt == 31U) ? 0ULL : (uint64_t)get_saved_state_reg(state, rt);
++		uint64_t base = addr & ~(bsize - 1ULL);
++		static const uint8_t zbuf[256] = {0};
++		if (copyout(zbuf, (user_addr_t)base, (size_t)bsize) != 0) {
++			return EFAULT;
++		}
++		__atomic_add_fetch(&gaokun_dczva_emul_count, 1ULL, __ATOMIC_RELAXED);
++		set_saved_state_pc(state, (register_t)(pc + 4ULL));
++		return 0;
++	}
++	return -1;
+ }
+ 
+ 

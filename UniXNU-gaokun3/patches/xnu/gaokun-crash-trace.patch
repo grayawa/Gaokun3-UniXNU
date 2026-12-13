@@ -1,0 +1,126 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1613,6 +1613,16 @@
+ 	proc_transend(p, 1);
+ 	proc_unlock(p);
+ 
++	extern void gaokun_record_proc_exit(int pid, const char *comm, int rv,
++	    uint32_t ns, uint64_t code, const char *desc, uint32_t cs_killed) __attribute__((weak_import));
++	if (&gaokun_record_proc_exit != NULL) {
++		uint32_t ns = (p->p_exit_reason != OS_REASON_NULL) ? p->p_exit_reason->osr_namespace : 0;
++		uint64_t code = (p->p_exit_reason != OS_REASON_NULL) ? p->p_exit_reason->osr_code : 0;
++		const char *desc = (p->p_exit_reason != OS_REASON_NULL) ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		uint32_t csk = (proc_getcsflags(p) & CS_KILLED) ? 1u : 0u;
++		gaokun_record_proc_exit(proc_getpid(p), p->p_name, rv, ns, code, desc, csk);
++	}
++
+ 	proc_prepareexit(p, rv, perf_notify);
+ 
+ 	/* Last thread to terminate will call proc_exit() */
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1239,6 +1239,20 @@
+ #endif /* __has_feature(ptrauth_calls) */
+ 
+ 	codes[1] = get_saved_state_pc(state);
++	extern void gaokun_record_user_abort(int pid, uint64_t pc, uint64_t lr,
++	    uint64_t far, uint32_t esr, uint64_t code0, uint32_t instr) __attribute__((weak_import));
++	if (&gaokun_record_user_abort != NULL) {
++		extern int proc_pid(struct proc *);
++		uint64_t fpc = get_saved_state_pc(state);
++		uint64_t flr = get_saved_state_lr(state);
++		uint32_t finstr = 0;
++		if (fpc >= 0x1000ULL && (fpc & 3ULL) == 0) {
++			(void)copyin((user_addr_t)fpc, (char *)&finstr, sizeof(finstr));
++		}
++		gaokun_record_user_abort(proc_pid(current_proc()), fpc, flr,
++		    (uint64_t)get_saved_state_reg(state, 0), esr, (uint64_t)codes[0], finstr);
++	}
++
+ 	exception_triage(exception, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+@@ -1381,6 +1395,14 @@
+ 	codes[0] = EXC_ARM_DA_ALIGN;
+ 	codes[1] = get_saved_state_pc(ss);
+ 
++	extern void gaokun_record_user_abort(int pid, uint64_t pc, uint64_t lr,
++	    uint64_t far, uint32_t esr, uint64_t code0, uint32_t instr) __attribute__((weak_import));
++	if (&gaokun_record_user_abort != NULL) {
++		extern int proc_pid(struct proc *);
++		gaokun_record_user_abort(proc_pid(current_proc()), get_saved_state_pc(ss),
++		    get_saved_state_lr(ss), get_saved_state_pc(ss), 0x88000000U, (uint64_t)codes[0], 0);
++	}
++
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+@@ -1406,6 +1428,14 @@
+ 	codes[0] = EXC_ARM_SP_ALIGN;
+ 	codes[1] = get_saved_state_sp(ss);
+ 
++	extern void gaokun_record_user_abort(int pid, uint64_t pc, uint64_t lr,
++	    uint64_t far, uint32_t esr, uint64_t code0, uint32_t instr) __attribute__((weak_import));
++	if (&gaokun_record_user_abort != NULL) {
++		extern int proc_pid(struct proc *);
++		gaokun_record_user_abort(proc_pid(current_proc()), get_saved_state_pc(ss),
++		    get_saved_state_lr(ss), get_saved_state_sp(ss), 0x98000000U, (uint64_t)codes[0], 0);
++	}
++
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+@@ -1681,6 +1711,20 @@
+ 		exit_with_jit_exception(current_proc());
+ 	}
+ 
++	extern void gaokun_record_user_abort(int pid, uint64_t pc, uint64_t lr,
++	    uint64_t far, uint32_t esr, uint64_t code0, uint32_t instr) __attribute__((weak_import));
++	if (&gaokun_record_user_abort != NULL) {
++		extern int proc_pid(struct proc *);
++		uint64_t fpc = get_saved_state_pc(state);
++		uint64_t flr = get_saved_state_lr(state);
++		uint32_t finstr = 0;
++		if (fpc >= 0x1000ULL && (fpc & 3ULL) == 0) {
++			(void)copyin((user_addr_t)fpc, (char *)&finstr, sizeof(finstr));
++		}
++		gaokun_record_user_abort(proc_pid(current_proc()), fpc, flr,
++		    (uint64_t)fault_addr, esr, (uint64_t)codes[0], finstr);
++	}
++
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8905,6 +8905,11 @@
+ 		}
+ 	}
+ 
++	extern void gaokun_record_proc_exec(int pid, const char *name, int err) __attribute__((weak_import));
++	if (&gaokun_record_proc_exec != NULL) {
++		gaokun_record_proc_exec(proc_getpid(p), p->p_name, error);
++	}
++
+ 	if (0 == error) {
+ 		/* The process's code signature related properties are
+ 		 * fully set up, so this is an opportune moment to log
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -590,6 +590,16 @@
+ 		rootdir_with_usecount = NULLVP;
+ 	}
+ 
++	extern void gaokun_record_lookup_fail(int pid, const char *name, int err, const char *path) __attribute__((weak_import));
++	if (&gaokun_record_lookup_fail != NULL && error != 0 && (cnp->cn_flags & HASBUF) && cnp->cn_pnbuf != NULL) {
++		char gaokun_lname[2 * MAXCOMLEN + 1];
++		gaokun_lname[0] = '\0';
++		proc_selfname(gaokun_lname, sizeof(gaokun_lname));
++		if (gaokun_lname[0] != '\0') {
++			gaokun_record_lookup_fail(proc_selfpid(), gaokun_lname, error, cnp->cn_pnbuf);
++		}
++	}
++
+ 	if ((cnp->cn_flags & HASBUF)) {
+ 		cnp->cn_flags &= ~HASBUF;
+ 		zfree(ZV_NAMEI, cnp->cn_pnbuf);

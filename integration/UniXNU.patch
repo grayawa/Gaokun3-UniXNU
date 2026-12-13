@@ -1,0 +1,21 @@
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 3dde210..48cf752 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -287,7 +287,7 @@ def platform_node(name, table):
+     return node(name, properties, children)
+ 
+ 
+-def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon=False, root_policies=False):
++def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon=False, root_policies=False, root_image=False):
+     root = read_fdt(Path(dtb).read_bytes())
+     entries = list(root.walk())
+     handles = {}
+@@ -374,6 +374,7 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     mappings += [('TrustCache', bytes(16))] if trust else []
+     mappings += [('GpuAddon', bytes(16))] if addon else []
+     mappings += [('RootPolicies', bytes(16))] if root_policies else []
++    mappings += [('RootImage', bytes(16))] if root_image else []
+     children = [node('chosen', chosen, [node('memory-map', mappings), node('manifest-properties'), *chosen_children])]
+     cpus = next((entry for entry in root.children if entry.name == 'cpus'), None)
+     if cpus is None:

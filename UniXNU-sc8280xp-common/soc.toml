@@ -1,0 +1,10 @@
+schema_version = 2
+
+[soc]
+name = "sc8280xp"
+description = "Qualcomm SC8280XP (Snapdragon 8cx Gen 3)"
+source_repository = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+source_revision = "master:arch/arm64/boot/dts/qcom/sc8280xp.dtsi"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform"]
